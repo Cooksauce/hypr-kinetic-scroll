@@ -1,4 +1,6 @@
 #pragma once
+#include "fling.hpp"
+#include <chrono>
 #include <hyprland/src/devices/IPointer.hpp>
 #include <wayland-server-core.h>
 #include <cstdint>
@@ -12,7 +14,7 @@ class KineticState {
 
     void onAxis(IPointer::SAxisEvent& e);
     void onPointerFrame();
-    void onTouchpadContact();
+    void onTouchpadContact(uint32_t fingers = 0, uint32_t timeMs = 0);
     void stopKinetic(const char* reason = nullptr);
     void setAppRule(const std::string& appClass, bool enabled);
     void setDefaultAppRule(bool enabled);
@@ -22,16 +24,23 @@ class KineticState {
     static int onStopTimer(void* data);
     static int onDecayTimer(void* data);
     void       beginDecay(const char* reason);
-    void       emitSyntheticScroll();
+    void       emitSyntheticScroll(fling::Point delta);
     bool       hasAppRule(const std::string& windowClass) const;
     bool       shouldProcessForWindow(const std::string& windowClass) const;
 
-    double    m_velocityV             = 0.0;
-    double    m_velocityH             = 0.0;
+    fling::History m_history;
+    fling::Curve   m_curve;
+    fling::Booster m_booster;
+    fling::Point   m_frameDelta;
+    double         m_launchFactor = 1;
+    uint32_t       m_launchMods = 0;
+    fling::Point   m_emitted;
+    std::chrono::steady_clock::time_point m_start;
     uint32_t  m_lastEventMs           = 0;
     bool      m_tracking              = false;
     bool      m_decaying              = false;
-    bool      m_axisEventInFrame      = false;
+    bool      m_fingerScroll          = false;
+    bool      m_axisStopInFrame       = false;
     bool      m_cancelOnStopTimer     = false;
     uintptr_t m_scrollTargetWindowKey = 0;
     uintptr_t m_scrollTargetSurfaceKey = 0;

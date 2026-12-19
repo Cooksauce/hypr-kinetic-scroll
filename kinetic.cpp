@@ -142,43 +142,32 @@ void KineticState::onAxis(IPointer::SAxisEvent& e) {
     if (!touchpadSource && !smoothMouse)
         return;
 
-    if (e.delta == 0.0 && e.deltaDiscrete == 0)
-        return;
-
-    const double scaledDelta = e.delta * getKineticConfigFloat("delta_multiplier", 1.25);
-
-    // Touching the pad again grabs the content and cancels existing momentum.
-    if (m_decaying) {
-        if (getKineticConfigInt("debug", 0)) {
-            std::ofstream log("/tmp/hypr-kinetic-scroll.log", std::ios::app);
-            if (log.is_open())
-                log << "[hypr-kinetic-scroll] onAxis: new gesture stops decay self=" << this << "\n";
+    if (e.delta == 0.0 && e.deltaDiscrete == 0) {
+        if (touchpadSource && m_tracking) {
+            m_axisStopInFrame = true;
+            m_lastEventMs = e.timeMs;
         }
-        stopKinetic("newGesture");
+        return;
     }
 
+    // A fresh scroll can arrive without a preceding hold event.
+    const bool finger = e.source == WL_POINTER_AXIS_SOURCE_FINGER;
+    if (m_decaying)
+        onTouchpadContact(finger ? 2 : 0, e.timeMs);
+    if (!finger || !targetKeys.windowKey || targetKeys.windowKey != m_scrollTargetWindowKey || targetKeys.surfaceKey != m_scrollTargetSurfaceKey)
+        m_booster = {};
+
     m_tracking              = true;
-    m_axisEventInFrame      = touchpadSource;
+    m_fingerScroll          = finger;
     m_scrollTargetWindowKey = targetKeys.windowKey;
     m_scrollTargetSurfaceKey = targetKeys.surfaceKey;
 
-    constexpr double alpha = 0.3;
-    uint32_t         dt    = e.timeMs - m_lastEventMs;
-
-    if (m_lastEventMs > 0 && dt > 0 && dt < 200) {
-        // Exponential smoothing of deltas
-        if (e.axis == WL_POINTER_AXIS_VERTICAL_SCROLL)
-            m_velocityV = alpha * scaledDelta + (1.0 - alpha) * m_velocityV;
-        else
-            m_velocityH = alpha * scaledDelta + (1.0 - alpha) * m_velocityH;
-    } else {
-        // First event or large gap - seed velocity directly
-        if (e.axis == WL_POINTER_AXIS_VERTICAL_SCROLL)
-            m_velocityV = scaledDelta;
-        else
-            m_velocityH = scaledDelta;
-    }
-
+    const bool vertical = e.axis == WL_POINTER_AXIS_VERTICAL_SCROLL;
+    const fling::Point delta = vertical ? fling::Point{0, e.delta} : fling::Point{e.delta, 0};
+    m_history.add(e.timeMs, delta);
+    if (touchpadSource)
+        m_frameDelta = m_frameDelta + delta;
+    const uint32_t dt = e.timeMs - m_lastEventMs;
     m_lastEventMs = e.timeMs;
 
     if (getKineticConfigInt("debug", 0)) {
@@ -192,8 +181,6 @@ void KineticState::onAxis(IPointer::SAxisEvent& e) {
                               " mouse=" + std::to_string(e.mouse ? 1 : 0) +
                               " discrete=" + std::to_string(e.deltaDiscrete) +
                               " dt=" + std::to_string(dt) +
-                              " v=" + std::to_string(m_velocityV) +
-                              " h=" + std::to_string(m_velocityH) +
                               " self=" + std::to_string(reinterpret_cast<uintptr_t>(this));
             HyprlandAPI::addNotification(PHANDLE, msg, CHyprColor{0.2, 0.6, 1.0, 1.0}, 1000);
             std::ofstream log("/tmp/hypr-kinetic-scroll.log", std::ios::app);
@@ -203,33 +190,39 @@ void KineticState::onAxis(IPointer::SAxisEvent& e) {
         }
     }
 
-    // A quick lift produces an axis-less frame before this timer. If fingers
-    // remain still, discard the stale velocity instead of applying it later.
+    // Never fling on inactivity alone for a touchpad. Smooth mice without
+    // an explicit axis stop still use the original timeout fallback.
     m_cancelOnStopTimer = touchpadSource;
-    wl_event_source_timer_update(m_stopTimer, touchpadSource ? 100 : 50);
+    wl_event_source_timer_update(m_stopTimer, touchpadSource ? fling::History::idleMs : 50);
     // Ensure decay timer is off while actively tracking
     wl_event_source_timer_update(m_decayTimer, 0);
 }
 
 void KineticState::onPointerFrame() {
-    if (m_axisEventInFrame) {
-        m_axisEventInFrame = false;
-        return;
-    }
-
-    if (!m_tracking)
-        return;
-
-    // An axis-less frame marks the end of the scroll sequence, but does not
-    // distinguish a finger lift from stationary fingers. Give libinput's hold
-    // event a chance to cancel stale velocity before emitting any momentum.
-    m_cancelOnStopTimer = false;
-    wl_event_source_timer_update(m_stopTimer, 32);
+    // One axis can stop while the other is still moving in this frame.
+    if (m_tracking && m_frameDelta.speed() > 0)
+        m_booster.update(m_lastEventMs, m_frameDelta * m_launchFactor);
+    else if (m_tracking && m_axisStopInFrame)
+        beginDecay("axisStop");
+    m_axisStopInFrame = false;
+    m_frameDelta = {};
 }
 
-void KineticState::onTouchpadContact() {
-    if (m_tracking || m_decaying)
+void KineticState::onTouchpadContact(uint32_t fingers, uint32_t timeMs) {
+    if (m_decaying && m_fingerScroll && fingers == 2) {
+        // Stop emitting immediately. Only an active follow-up swipe may
+        // reuse the old launch velocity, never an idle lift.
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - m_start;
+        m_booster = fling::Booster(m_curve, elapsed.count(), timeMs);
+        m_decaying = false;
+        m_tracking = true;
+        m_history = {};
+        m_cancelOnStopTimer = true;
+        wl_event_source_timer_update(m_decayTimer, 0);
+        wl_event_source_timer_update(m_stopTimer, fling::Booster::timeoutMs);
+    } else if (m_tracking || m_decaying) {
         stopKinetic("touchpadContact");
+    }
 }
 
 void KineticState::stopKinetic(const char* reason) {
@@ -238,11 +231,13 @@ void KineticState::stopKinetic(const char* reason) {
         if (log.is_open())
             log << "[hypr-kinetic-scroll] stopKinetic reason=" << (reason ? reason : "(null)") << " self=" << this << "\n";
     }
-    m_velocityV            = 0.0;
-    m_velocityH            = 0.0;
+    m_history              = {};
+    m_booster              = {};
+    m_frameDelta           = {};
+    m_axisStopInFrame      = false;
     m_tracking             = false;
     m_decaying             = false;
-    m_axisEventInFrame     = false;
+    m_fingerScroll         = false;
     m_cancelOnStopTimer    = false;
     m_lastEventMs          = 0;
     m_scrollTargetWindowKey = 0;
@@ -253,14 +248,6 @@ void KineticState::stopKinetic(const char* reason) {
 
 int KineticState::onStopTimer(void* data) {
     auto* self = static_cast<KineticState*>(data);
-
-    if (getKineticConfigInt("debug", 0)) {
-        std::ofstream log("/tmp/hypr-kinetic-scroll.log", std::ios::app);
-        if (log.is_open()) {
-            log << "[hypr-kinetic-scroll] stopTimer tracking=" << (self->m_tracking ? 1 : 0)
-                << " v=" << self->m_velocityV << " h=" << self->m_velocityH << " self=" << self << "\n";
-        }
-    }
 
     if (!self->m_tracking)
         return 0;
@@ -284,18 +271,40 @@ void KineticState::beginDecay(const char* reason) {
             log << "[hypr-kinetic-scroll] beginDecay reason=" << reason << " self=" << this << "\n";
     }
 
-    const double minVelocity = getKineticConfigFloat("min_velocity", 0.5);
-    if (std::abs(m_velocityV) < minVelocity && std::abs(m_velocityH) < minVelocity) {
+    const auto velocity = m_history.velocity(m_lastEventMs) * getKineticConfigFloat("delta_multiplier", 1.0);
+    // Keep the existing cutoff in raw units per nominal 8 ms, independent
+    // of the timer interval. It only gates launch, never the curve's tail.
+    if (velocity.speed() * 0.008 < getKineticConfigFloat("min_velocity", 0.25)) {
         stopKinetic("belowThreshold");
         return;
     }
+
+    static auto globalFactor = CConfigValue<Config::FLOAT>("input:touchpad:scroll_factor");
+    const auto window = g_pInputManager->m_lastMouseFocus.lock();
+    const double factor = window ? window->getScrollTouchpad() : *globalFactor;
+    const Vector2D size = window ? window->m_realSize->value() : Vector2D{1920, 1080};
+    const auto mods = g_pInputManager->getModsFromAllKBs();
+    const auto release = velocity * factor;
+    const auto carry = mods == m_launchMods ? m_booster.carry(m_lastEventMs, release) : fling::Point{};
+    m_curve = fling::Curve(release, {size.x, size.y}, carry);
+    m_booster = {};
+    m_launchMods = mods;
+    m_launchFactor = factor;
+    if (m_curve.duration == 0) {
+        stopKinetic("noTravel");
+        return;
+    }
+    const int interval = std::max(1, getKineticConfigInt("interval_ms", 8));
+    const int elapsed = m_history.elapsedAtLift(m_lastEventMs, interval);
+    m_start = std::chrono::steady_clock::now() - std::chrono::milliseconds(elapsed);
+    m_emitted = {};
 
     m_tracking = false;
     m_decaying = true;
     m_cancelOnStopTimer = false;
 
     wl_event_source_timer_update(m_stopTimer, 0);
-    wl_event_source_timer_update(m_decayTimer, getKineticConfigInt("interval_ms", 16));
+    wl_event_source_timer_update(m_decayTimer, interval - elapsed);
 }
 
 int KineticState::onDecayTimer(void* data) {
@@ -340,51 +349,43 @@ int KineticState::onDecayTimer(void* data) {
         }
     }
 
-    // Apply deceleration
-    const double decel = getKineticConfigFloat("decel", 0.92);
-    self->m_velocityV *= decel;
-    self->m_velocityH *= decel;
-
-    const double minVelocity = getKineticConfigFloat("min_velocity", 0.5);
-    bool activeV = std::abs(self->m_velocityV) >= minVelocity;
-    bool activeH = std::abs(self->m_velocityH) >= minVelocity;
-
-    if (!activeV && !activeH) {
+    const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - self->m_start;
+    const auto position = self->m_curve.position(elapsed.count());
+    // Quantize cumulative position, so subpixel remainders survive each tick.
+    const fling::Point rounded{std::round(position.x * 256) / 256, std::round(position.y * 256) / 256};
+    self->emitSyntheticScroll(rounded - self->m_emitted);
+    self->m_emitted = rounded;
+    if (elapsed.count() >= self->m_curve.duration) {
         self->stopKinetic("decayDone");
         return 0;
     }
 
-    self->emitSyntheticScroll();
-
-    // Re-arm for next frame
-    wl_event_source_timer_update(self->m_decayTimer, getKineticConfigInt("interval_ms", 16));
+    wl_event_source_timer_update(self->m_decayTimer, std::max(1, getKineticConfigInt("interval_ms", 8)));
     return 0;
 }
 
-void KineticState::emitSyntheticScroll() {
-    static auto PSCROLLFACTOR = CConfigValue<Hyprlang::FLOAT>("input:touchpad:scroll_factor");
+void KineticState::emitSyntheticScroll(fling::Point delta) {
+    if (delta.x == 0 && delta.y == 0)
+        return;
     auto     now         = std::chrono::steady_clock::now();
     uint32_t timeMs      = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
-    double   scrollFactor = *PSCROLLFACTOR;
 
-    const double minVelocity = getKineticConfigFloat("min_velocity", 0.5);
-
-    if (std::abs(m_velocityV) >= minVelocity) {
+    if (delta.y != 0) {
         g_pSeatManager->sendPointerAxis(
             timeMs,
             WL_POINTER_AXIS_VERTICAL_SCROLL,
-            m_velocityV * scrollFactor,
+            delta.y,
             0,   // discrete
             0,   // v120
             WL_POINTER_AXIS_SOURCE_CONTINUOUS,
             WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
     }
 
-    if (std::abs(m_velocityH) >= minVelocity) {
+    if (delta.x != 0) {
         g_pSeatManager->sendPointerAxis(
             timeMs,
             WL_POINTER_AXIS_HORIZONTAL_SCROLL,
-            m_velocityH * scrollFactor,
+            delta.x,
             0,
             0,
             WL_POINTER_AXIS_SOURCE_CONTINUOUS,

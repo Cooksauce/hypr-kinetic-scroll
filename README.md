@@ -12,8 +12,8 @@ Releases: https://github.com/savonovv/hypr-kinetic-scroll/releases
 ## Features
 
 - Touchpad-only inertia (ignores real mouse wheels)
-- Exponential velocity smoothing with configurable decay
-- Momentum starts only after fingers leave the touchpad
+- Release velocity estimated from three timestamped scroll samples
+- Time-based cubic Bézier glide starting on the axis stop frame
 - Touching the touchpad again stops active momentum
 - Synthetic scroll emission via Hyprland seat manager
 - Configurable thresholds and frame interval
@@ -29,14 +29,17 @@ Releases: https://github.com/savonovv/hypr-kinetic-scroll/releases
 
 ```bash
 make
+make check
 ```
+
+`make check` tests the velocity estimator and glide curve without running Hyprland.
 
 ## Install via hyprpm (build locally)
 
 This is the safest way to get a matching binary for your Hyprland version:
 
 ```bash
-hyprpm add https://github.com/savonovv/hypr-kinetic-scroll
+hyprpm add https://github.com/Cooksauce/hypr-kinetic-scroll
 hyprpm update
 hyprpm enable hypr-kinetic-scroll
 ```
@@ -62,10 +65,9 @@ Add these to your Hyprland config (e.g. `~/.config/hypr/input.conf`):
 
 ```ini
 plugin:kinetic-scroll:enabled = 1
-plugin:kinetic-scroll:decel = 0.92
-plugin:kinetic-scroll:min_velocity = 0.5
-plugin:kinetic-scroll:interval_ms = 16
-plugin:kinetic-scroll:delta_multiplier = 1.25
+plugin:kinetic-scroll:min_velocity = 0.25
+plugin:kinetic-scroll:interval_ms = 8
+plugin:kinetic-scroll:delta_multiplier = 1.0
 plugin:kinetic-scroll:disable_in_browser = 1
 plugin:kinetic-scroll:stop_on_target_change = 1
 plugin:kinetic-scroll:disabled_classes =
@@ -124,16 +126,26 @@ kinetic-scroll-rule enable firefox
 
 Notes:
 
-- `decel` is a multiplier applied each frame (lower = faster stop).
-- `min_velocity` is the cutoff threshold for stopping inertia.
-- `interval_ms` controls the decay frame rate (lower = smoother).
-- `delta_multiplier` scales swipe impulse (higher = faster acceleration buildup).
+- `min_velocity` is the minimum launch speed in raw scroll units per 8 ms, after `delta_multiplier` and before Hyprland's scroll factor.
+- `interval_ms` sets how often the timer samples the curve. Changing it does not change the glide distance.
+- `delta_multiplier` scales release speed. Start at `1.0`. Doubling it quadruples travel until the distance cap.
 - `disable_in_browser` keeps native browser kinetic scrolling when set to `1`.
 - `disabled_classes` disables kinetic scrolling for exact window classes.
 - `stop_on_target_change` stops active inertia when scroll target window changes.
 
-The plugin also respects Hyprland's `input:touchpad:scroll_factor` for
-synthetic events.
+The plugin uses the window's `scroll_touchpad` override when set, otherwise
+Hyprland's `input:touchpad:scroll_factor`. The first tick accounts for time
+since the last movement, capped at one timer interval to avoid a jump.
+The model follows Chromium 157's [Wayland velocity estimation](https://github.com/chromium/chromium/blob/157.0.8103.39/ui/ozone/platform/wayland/host/wayland_event_source.cc#L1091)
+and [fling curve](https://github.com/chromium/chromium/blob/157.0.8103.39/ui/events/gestures/physics_based_fling_curve.cc).
+An isolated flick lasts at most two seconds and travels up to three window
+lengths per axis in Chromium's pixel units. Apps can scale or round the
+resulting scroll events differently.
+
+Like Chromium's [fling booster](https://github.com/chromium/chromium/blob/157.0.8103.39/ui/events/blink/fling_booster.cc),
+a fast follow-up flick in the same direction adds the previous launch velocity
+and raises the distance limit proportionally. Touching the pad still stops
+the animation immediately. A pause or reversal cancels the boost.
 
 ## Test / Verify
 
@@ -145,7 +157,9 @@ synthetic events.
 5) Touch the pad with one finger while momentum is active. Scrolling should
    stop immediately.
 6) Scroll quickly, stop with both fingers still touching, then lift them. No
-   queued momentum should resume after the lift.
+    queued momentum should resume after the lift.
+7) Flick repeatedly down a long document. Each flick should build speed.
+   Reverse direction and check that the first upward flick starts normally.
 
 ## Debug
 

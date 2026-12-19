@@ -11,10 +11,16 @@ OUT = $(PLUGIN_NAME).so
 
 all: $(OUT)
 
-$(OUT): $(SRC) globals.hpp kinetic.hpp
+$(OUT): $(SRC) globals.hpp kinetic.hpp fling.hpp
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(SRC) -o $@ `$(PKG_CONFIG)`
+
+check: fling_test.cpp fling.hpp
+	mkdir -p build
+	$(CXX) -std=c++23 -Wall -Wextra -Werror -UNDEBUG fling_test.cpp -o build/fling_test
+	./build/fling_test
 
 clean:
 	rm -f $(OUT)
+	rm -f build/fling_test
 
-.PHONY: all clean
+.PHONY: all check clean
